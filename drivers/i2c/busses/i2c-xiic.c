@@ -55,6 +55,18 @@ enum i2c_scl_freq {
 };
 
 /**
+ * enum xiic_slave_state - State of the I2C slave operation
+ * @XIIC_SLAVE_STATE_IDLE: No slave transaction in progress
+ * @XIIC_SLAVE_STATE_RECV: Slave receiving data from master (write)
+ * @XIIC_SLAVE_STATE_SEND: Slave sending data to master (read)
+ */
+enum xiic_slave_state {
+	XIIC_SLAVE_STATE_IDLE,
+	XIIC_SLAVE_STATE_RECV,
+	XIIC_SLAVE_STATE_SEND,
+};
+
+/**
  * struct xiic_i2c - Internal representation of the XIIC I2C bus
  * @dev: Pointer to device structure
  * @base: Memory base of the HW registers
@@ -94,6 +106,14 @@ struct xiic_i2c {
 	enum xiic_endian endianness;
 	struct clk *clk;
 	enum xilinx_i2c_state state;
+
+	/* Slave mode support */
+	struct i2c_client *slave;		/* Registered slave client */
+	enum xiic_slave_state slave_state;	/* Current slave state */
+	u16 slave_addr;				/* Configured slave address */
+	bool slave_enabled;			/* Slave mode active */
+	u8 *slave_tx_data;			/* Buffer for slave TX data */
+	int slave_tx_pos;			/* Position in slave TX buffer */
 	bool singlemaster;
 	bool dynamic;
 	bool prev_msg_tx;
@@ -244,9 +264,66 @@ static const struct timing_regs timing_reg_values[] = {
 
 #define xiic_tx_space(i2c) ((i2c)->tx_msg->len - (i2c)->tx_pos)
 #define xiic_rx_space(i2c) ((i2c)->rx_msg->len - (i2c)->rx_pos)
+#define xiic_slave_tx_space(i2c) (I2C_SMBUS_BLOCK_MAX - (i2c)->slave_tx_pos) /* Limit to block max initially */
 
 static int xiic_start_xfer(struct xiic_i2c *i2c, struct i2c_msg *msgs, int num);
 static void __xiic_start_xfer(struct xiic_i2c *i2c);
+
+static void xiic_read_slave_rx(struct xiic_i2c *i2c)
+{
+	u8 bytes_in_fifo = xiic_getreg8(i2c, XIIC_RFO_REG_OFFSET) + 1;
+	int i;
+
+	dev_dbg(i2c->dev, "%s: bytes in fifo: %d\n", __func__, bytes_in_fifo);
+
+	for (i = 0; i < bytes_in_fifo && i2c->slave_state == XIIC_SLAVE_STATE_RECV; i++) {
+		u8 byte = xiic_getreg8(i2c, XIIC_DRR_REG_OFFSET);
+		i2c_slave_event(i2c->slave, I2C_SLAVE_WRITE_RECEIVED, &byte);
+	}
+
+	if (xiic_getreg8(i2c, XIIC_RFO_REG_OFFSET) == 0) {
+		/* FIFO empty, check if transaction ended */
+		u8 sr = xiic_getreg8(i2c, XIIC_SR_REG_OFFSET);
+		if (!(sr & XIIC_SR_BUS_BUSY_MASK)) {
+			i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+			i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, NULL);
+		}
+	}
+}
+
+static void xiic_fill_slave_tx_fifo(struct xiic_i2c *i2c)
+{
+	int fifo_space = IIC_TX_FIFO_DEPTH - xiic_getreg8(i2c, XIIC_TFO_REG_OFFSET) - 1;
+	int len = xiic_slave_tx_space(i2c);
+	u8 byte;
+
+	if (len > fifo_space)
+		len = fifo_space;
+
+	dev_dbg(i2c->dev, "%s: filling %d bytes\n", __func__, len);
+
+	while (len--) {
+		i2c_slave_event(i2c->slave, I2C_SLAVE_READ_PROCESSED, &byte);
+		xiic_setreg8(i2c, XIIC_DTR_REG_OFFSET, byte);
+
+		if (xiic_getreg8(i2c, XIIC_TFO_REG_OFFSET) == 0) {
+			/* FIFO empty, check if transaction ended */
+			u8 sr = xiic_getreg8(i2c, XIIC_SR_REG_OFFSET);
+			if (!(sr & XIIC_SR_BUS_BUSY_MASK)) {
+				i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+				i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, NULL);
+				xiic_irq_dis(i2c, XIIC_INTR_TX_EMPTY_MASK);
+			}
+		}
+	}
+
+	if (i2c->slave_state == XIIC_SLAVE_STATE_SEND &&
+	    xiic_getreg8(i2c, XIIC_TFO_REG_OFFSET) == 0) {
+		/* No more data expected, wait for STOP */
+		xiic_irq_dis(i2c, XIIC_INTR_TX_EMPTY_MASK);
+		xiic_irq_en(i2c, XIIC_INTR_BNB_MASK | XIIC_INTR_NAAS_MASK);
+	}
+}
 
 static int xiic_i2c_runtime_suspend(struct device *dev)
 {
@@ -754,7 +831,93 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 		__func__, xiic_getreg32(i2c, XIIC_IISR_OFFSET),
 		xiic_getreg8(i2c, XIIC_CR_REG_OFFSET));
 
-	/* Service requesting interrupt */
+	/* Handle slave mode interrupts first if enabled */
+	if (i2c->slave_enabled && i2c->slave && pend) {
+		u8 sr = xiic_getreg8(i2c, XIIC_SR_REG_OFFSET);
+		bool handled = false;
+
+		/* Addressed as slave */
+		if (pend & XIIC_INTR_AAS_MASK) {
+			clr |= XIIC_INTR_AAS_MASK;
+			dev_dbg(i2c->dev, "Slave addressed (AAS)\n");
+
+			if (i2c->slave_state != XIIC_SLAVE_STATE_IDLE) {
+				i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, NULL);
+				i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+				xiic_clear_rx_fifo(i2c);
+				xiic_irq_dis(i2c, XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_RX_FULL_MASK);
+			}
+
+			if (sr & XIIC_SR_MSTR_RDING_SLAVE_MASK) {
+				/* Master reading from slave */
+				i2c->slave_state = XIIC_SLAVE_STATE_SEND;
+				i2c->slave_tx_pos = 0;
+				u8 dummy = 0;
+				i2c_slave_event(i2c->slave, I2C_SLAVE_READ_REQUESTED, &dummy);
+				xiic_fill_slave_tx_fifo(i2c);
+				xiic_irq_en(i2c, XIIC_INTR_TX_EMPTY_MASK);
+			} else {
+				/* Master writing to slave */
+				i2c->slave_state = XIIC_SLAVE_STATE_RECV;
+				i2c_slave_event(i2c->slave, I2C_SLAVE_WRITE_REQUESTED, NULL);
+				if (xiic_getreg8(i2c, XIIC_RFO_REG_OFFSET) > 0) {
+					xiic_read_slave_rx(i2c);
+				}
+				xiic_setreg8(i2c, XIIC_RFD_REG_OFFSET, IIC_RX_FIFO_DEPTH - 1);
+				xiic_irq_en(i2c, XIIC_INTR_RX_FULL_MASK);
+			}
+			handled = true;
+		}
+
+		/* Not addressed as slave - end transaction */
+		if (pend & XIIC_INTR_NAAS_MASK) {
+			clr |= XIIC_INTR_NAAS_MASK;
+			dev_dbg(i2c->dev, "Slave not addressed (NAAS)\n");
+			if (i2c->slave_state != XIIC_SLAVE_STATE_IDLE) {
+				i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, NULL);
+				i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+				xiic_clear_rx_fifo(i2c);
+				xiic_irq_dis(i2c, XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_RX_FULL_MASK);
+			}
+			handled = true;
+		}
+
+		/* Bus not busy - end transaction */
+		if (pend & XIIC_INTR_BNB_MASK) {
+			clr |= XIIC_INTR_BNB_MASK;
+			dev_dbg(i2c->dev, "Slave bus not busy (BNB)\n");
+			if (i2c->slave_state != XIIC_SLAVE_STATE_IDLE) {
+				i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, NULL);
+				i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+				xiic_clear_rx_fifo(i2c);
+				xiic_irq_dis(i2c, XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_RX_FULL_MASK | XIIC_INTR_BNB_MASK);
+			}
+			xiic_irq_dis(i2c, XIIC_INTR_BNB_MASK);
+			handled = true;
+		}
+
+		/* Slave receive data */
+		if (i2c->slave_state == XIIC_SLAVE_STATE_RECV && pend & XIIC_INTR_RX_FULL_MASK) {
+			clr |= XIIC_INTR_RX_FULL_MASK;
+			xiic_read_slave_rx(i2c);
+			handled = true;
+		}
+
+		/* Slave transmit data */
+		if (i2c->slave_state == XIIC_SLAVE_STATE_SEND && pend & XIIC_INTR_TX_EMPTY_MASK) {
+			clr |= XIIC_INTR_TX_EMPTY_MASK;
+			xiic_fill_slave_tx_fifo(i2c);
+			handled = true;
+		}
+
+		if (handled) {
+			xiic_setreg32(i2c, XIIC_IISR_OFFSET, clr);
+			mutex_unlock(&i2c->lock);
+			return IRQ_HANDLED;
+		}
+	}
+
+	/* Service requesting interrupt for master mode */
 	if ((pend & XIIC_INTR_ARB_LOST_MASK) ||
 	    ((pend & XIIC_INTR_TX_ERROR_MASK) &&
 	    !(pend & XIIC_INTR_RX_FULL_MASK))) {
@@ -895,6 +1058,94 @@ out:
 
 	mutex_unlock(&i2c->lock);
 	return IRQ_HANDLED;
+}
+
+static int xiic_reg_slave(struct i2c_client *slave)
+{
+	struct xiic_i2c *i2c = i2c_get_adapdata(slave->adapter);
+	int ret = 0;
+
+	mutex_lock(&i2c->lock);
+
+	if (i2c->slave != NULL) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	i2c->slave = slave;
+	i2c->slave_addr = slave->addr & 0x7F;
+	i2c->slave_tx_data = kmalloc(I2C_SMBUS_BLOCK_MAX, GFP_KERNEL);
+	if (i2c->slave_tx_data == NULL) {
+		ret = -ENOMEM;
+		i2c->slave = NULL;
+		goto out;
+	}
+
+	i2c->slave_enabled = true;
+	i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+	i2c->slave_tx_pos = 0;
+
+	xiic_setreg16(i2c, XIIC_ADR_REG_OFFSET, i2c->slave_addr);
+
+	xiic_irq_en(i2c, XIIC_INTR_AAS_MASK | XIIC_INTR_NAAS_MASK);
+
+	ret = xiic_clear_rx_fifo(i2c);
+	if (ret)
+		goto err_clear_fifo;
+
+	xiic_setreg8(i2c, XIIC_CR_REG_OFFSET,
+		     xiic_getreg8(i2c, XIIC_CR_REG_OFFSET) |
+		     XIIC_CR_TX_FIFO_RESET_MASK);
+
+	goto out;
+
+err_clear_fifo:
+	kfree(i2c->slave_tx_data);
+	i2c->slave_tx_data = NULL;
+	i2c->slave = NULL;
+	i2c->slave_enabled = false;
+	i2c->slave_addr = 0;
+	i2c->slave_tx_pos = 0;
+	xiic_setreg16(i2c, XIIC_ADR_REG_OFFSET, 0);
+
+out:
+	mutex_unlock(&i2c->lock);
+	return ret;
+}
+
+static int xiic_unreg_slave(struct i2c_client *slave)
+{
+	struct xiic_i2c *i2c = i2c_get_adapdata(slave->adapter);
+
+	mutex_lock(&i2c->lock);
+
+	if (i2c->slave_state != XIIC_SLAVE_STATE_IDLE) {
+		u8 dummy = 0;
+		i2c_slave_event(i2c->slave, I2C_SLAVE_STOP, &dummy);
+		i2c->slave_state = XIIC_SLAVE_STATE_IDLE;
+	}
+
+	xiic_irq_dis(i2c, XIIC_INTR_AAS_MASK | XIIC_INTR_NAAS_MASK |
+		     XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_RX_FULL_MASK |
+		     XIIC_INTR_BNB_MASK);
+
+	xiic_clear_rx_fifo(i2c);
+	xiic_setreg8(i2c, XIIC_CR_REG_OFFSET,
+		     xiic_getreg8(i2c, XIIC_CR_REG_OFFSET) |
+		     XIIC_CR_TX_FIFO_RESET_MASK);
+
+	kfree(i2c->slave_tx_data);
+	i2c->slave_tx_data = NULL;
+
+	i2c->slave = NULL;
+	i2c->slave_enabled = false;
+	i2c->slave_addr = 0;
+	i2c->slave_tx_pos = 0;
+
+	xiic_setreg16(i2c, XIIC_ADR_REG_OFFSET, 0);
+
+	mutex_unlock(&i2c->lock);
+	return 0;
 }
 
 static int xiic_bus_busy(struct xiic_i2c *i2c)
@@ -1394,13 +1645,19 @@ static int xiic_xfer_atomic(struct i2c_adapter *adap, struct i2c_msg *msgs, int 
 
 static u32 xiic_func(struct i2c_adapter *adap)
 {
-	return I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL | I2C_FUNC_SMBUS_BLOCK_DATA;
+	u32 func = I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL | I2C_FUNC_SMBUS_BLOCK_DATA;
+#if IS_ENABLED(CONFIG_I2C_SLAVE)
+	func |= I2C_FUNC_SLAVE;
+#endif
+	return func;
 }
 
 static const struct i2c_algorithm xiic_algorithm = {
 	.master_xfer = xiic_xfer,
 	.master_xfer_atomic = xiic_xfer_atomic,
 	.functionality = xiic_func,
+	.reg_slave = xiic_reg_slave,
+	.unreg_slave = xiic_unreg_slave,
 };
 
 static const struct i2c_adapter xiic_adapter = {
