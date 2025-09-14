@@ -104,6 +104,7 @@ struct xiic_i2c {
 	bool atomic;
 	spinlock_t atomic_lock;		/* Lock for atomic transfer mode */
 	enum xilinx_i2c_state atomic_xfer_state;
+	u8 slave_addr;
 };
 
 struct xiic_version_data {
@@ -495,6 +496,12 @@ static int xiic_reinit(struct xiic_i2c *i2c)
 	/* Enable IIC Device, remove Tx Fifo reset & disable general call. */
 	xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, XIIC_CR_ENABLE_DEVICE_MASK);
 
+	if (i2c->slave_addr) {
+		xiic_setreg8(i2c, XIIC_ADR_REG_OFFSET, i2c->slave_addr);
+		xiic_irq_clr_en(i2c,
+				XIIC_INTR_AAS_MASK | XIIC_INTR_NAAS_MASK);
+	}
+
 	/* make sure RX fifo is empty */
 	ret = xiic_clear_rx_fifo(i2c);
 	if (ret)
@@ -754,6 +761,43 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 		__func__, xiic_getreg32(i2c, XIIC_IISR_OFFSET),
 		xiic_getreg8(i2c, XIIC_CR_REG_OFFSET));
 
+	if (i2c->slave_addr) {
+		if (pend & XIIC_INTR_AAS_MASK) { /* Addressed as Slave */
+			clr |= XIIC_INTR_AAS_MASK;
+			u8 val;
+
+			/* Check if master is reading from us or writing to us */
+			if (xiic_getreg8(i2c, XIIC_SR_REG_OFFSET) &
+			    XIIC_SR_MSTR_RDING_SLAVE_MASK) {
+				/* Master is reading from slave (slave-transmit) */
+				i2c_slave_event(&i2c->adap,
+						I2C_SLAVE_READ_REQUESTED, &val);
+				/* Write the first byte requested by the client driver */
+				xiic_setreg16(i2c, XIIC_DTR_REG_OFFSET, val);
+				/* Enable TX interrupts to send more data */
+				xiic_irq_en(i2c, XIIC_INTR_TX_EMPTY_MASK);
+			} else {
+				/* Master is writing to slave (slave-receive) */
+				i2c_slave_event(&i2c->adap,
+						I2C_SLAVE_WRITE_REQUESTED, &val);
+				/* Enable RX interrupt to receive data */
+				xiic_irq_en(i2c, XIIC_INTR_RX_FULL_MASK);
+			}
+			goto out;
+		}
+
+		if (pend & XIIC_INTR_NAAS_MASK) { /* Not Addressed as Slave (STOP) */
+			clr |= XIIC_INTR_NAAS_MASK;
+			u8 val;
+
+			i2c_slave_event(&i2c->adap, I2C_SLAVE_STOP, &val);
+			/* Disable slave interrupts until addressed again */
+			xiic_irq_dis(i2c, XIIC_TX_INTERRUPTS |
+								  XIIC_INTR_RX_FULL_MASK);
+			goto out;
+		}
+	}
+
 	/* Service requesting interrupt */
 	if ((pend & XIIC_INTR_ARB_LOST_MASK) ||
 	    ((pend & XIIC_INTR_TX_ERROR_MASK) &&
@@ -787,6 +831,19 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 	}
 	if (pend & XIIC_INTR_RX_FULL_MASK) {
 		/* Receive register/FIFO is full */
+		if (i2c->slave_addr &&
+		    !(xiic_getreg8(i2c, XIIC_CR_REG_OFFSET) & XIIC_CR_MSMS_MASK)) {
+			u8 val;
+
+			clr |= XIIC_INTR_RX_FULL_MASK;
+			while (!(xiic_getreg8(i2c, XIIC_SR_REG_OFFSET) &
+				 XIIC_SR_RX_FIFO_EMPTY_MASK)) {
+				val = xiic_getreg8(i2c, XIIC_DRR_REG_OFFSET);
+				i2c_slave_event(&i2c->adap,
+						I2C_SLAVE_WRITE_RECEIVED, &val);
+			}
+			goto out;
+		}
 
 		clr |= XIIC_INTR_RX_FULL_MASK;
 		if (!i2c->rx_msg) {
@@ -823,6 +880,17 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 	}
 	if (pend & (XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_TX_HALF_MASK)) {
 		/* Transmit register/FIFO is empty or ½ empty */
+		if (i2c->slave_addr &&
+		    !(xiic_getreg8(i2c, XIIC_CR_REG_OFFSET) & XIIC_CR_MSMS_MASK)) {
+			u8 val;
+
+			clr |= (pend & (XIIC_INTR_TX_EMPTY_MASK |
+								XIIC_INTR_TX_HALF_MASK));
+			i2c_slave_event(&i2c->adap, I2C_SLAVE_READ_PROCESSED,
+						&val);
+			xiic_setreg16(i2c, XIIC_DTR_REG_OFFSET, val);
+			goto out;
+		}
 
 		clr |= (pend &
 			(XIIC_INTR_TX_EMPTY_MASK | XIIC_INTR_TX_HALF_MASK));
@@ -835,7 +903,8 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 
 		if (xiic_tx_space(i2c)) {
 			xiic_fill_tx_fifo(i2c);
-		} else {
+		}
+		 else {
 			/* current message fully written */
 			dev_dbg(i2c->adap.dev.parent,
 				"%s end of message sent, nmsgs: %d\n",
@@ -847,7 +916,8 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 				i2c->nmsgs--;
 				i2c->tx_msg++;
 				xfer_more = 1;
-			} else {
+			}
+			 else {
 				xiic_irq_dis(i2c, XIIC_INTR_TX_HALF_MASK);
 
 				dev_dbg(i2c->adap.dev.parent,
@@ -878,7 +948,7 @@ static irqreturn_t xiic_process(int irq, void *dev_id)
 		if (i2c->nmsgs == 1 && !i2c->rx_msg &&
 		    xiic_tx_space(i2c) == 0)
 			wakeup_code = STATE_DONE;
-		else
+		 else
 			wakeup_code = STATE_ERROR;
 	}
 
@@ -896,6 +966,7 @@ out:
 	mutex_unlock(&i2c->lock);
 	return IRQ_HANDLED;
 }
+
 
 static int xiic_bus_busy(struct xiic_i2c *i2c)
 {
@@ -933,7 +1004,7 @@ static void xiic_recv_atomic(struct xiic_i2c *i2c)
 
 			/* Clear Rx full and Tx error interrupts. */
 			xiic_irq_clr_en(i2c, XIIC_INTR_RX_FULL_MASK |
-					XIIC_INTR_TX_ERROR_MASK);
+								XIIC_INTR_TX_ERROR_MASK);
 		}
 		if (xiic_error_check(i2c))
 			return;
@@ -970,7 +1041,7 @@ static void xiic_start_recv(struct xiic_i2c *i2c)
 
 		/* Clear and enable Rx full interrupt. */
 		xiic_irq_clr_en(i2c, XIIC_INTR_RX_FULL_MASK |
-				XIIC_INTR_TX_ERROR_MASK);
+						XIIC_INTR_TX_ERROR_MASK);
 
 		/*
 		 * We want to get all but last byte, because the TX_ERROR IRQ
@@ -989,8 +1060,8 @@ static void xiic_start_recv(struct xiic_i2c *i2c)
 
 		/* write the address */
 		xiic_setreg16(i2c, XIIC_DTR_REG_OFFSET,
-			      i2c_8bit_addr_from_msg(msg) |
-			      XIIC_TX_DYN_START_MASK);
+				      i2c_8bit_addr_from_msg(msg) |
+					      XIIC_TX_DYN_START_MASK);
 
 		/* If last message, include dynamic stop bit with length */
 		val = (i2c->nmsgs == 1) ? XIIC_TX_DYN_STOP_MASK : 0;
@@ -1037,25 +1108,25 @@ static void xiic_start_recv(struct xiic_i2c *i2c)
 		if (cr & XIIC_CR_MSMS_MASK) {
 			/* Already a master, RSTA should be set */
 			xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, (cr |
-					XIIC_CR_REPEATED_START_MASK) &
-					~(XIIC_CR_DIR_IS_TX_MASK));
+									XIIC_CR_REPEATED_START_MASK) &
+								~(XIIC_CR_DIR_IS_TX_MASK));
 		}
 
 		xiic_setreg8(i2c, XIIC_RFD_REG_OFFSET, rfd_set);
 
 		/* Clear and enable Rx full and transmit complete interrupts */
 		xiic_irq_clr_en(i2c, XIIC_INTR_RX_FULL_MASK |
-				XIIC_INTR_TX_ERROR_MASK);
+						XIIC_INTR_TX_ERROR_MASK);
 
 		/* Write the address */
 		xiic_setreg16(i2c, XIIC_DTR_REG_OFFSET,
-			      i2c_8bit_addr_from_msg(msg));
+				      i2c_8bit_addr_from_msg(msg));
 
 		/* Write to Control Register,to start transaction in Rx mode */
 		if ((cr & XIIC_CR_MSMS_MASK) == 0) {
 			xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, (cr |
-					XIIC_CR_MSMS_MASK)
-					& ~(XIIC_CR_DIR_IS_TX_MASK));
+									XIIC_CR_MSMS_MASK)
+								& ~(XIIC_CR_DIR_IS_TX_MASK));
 		}
 		if (!i2c->atomic)
 			dev_dbg(i2c->adap.dev.parent, "%s end, ISR: 0x%x, CR: 0x%x\n",
@@ -1103,7 +1174,7 @@ static void xiic_send_rem_atomic(struct xiic_i2c *i2c)
 					/* Write to CR to stop */
 					cr = xiic_getreg8(i2c, XIIC_CR_REG_OFFSET);
 					xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, cr &
-						     ~XIIC_CR_MSMS_MASK);
+									~XIIC_CR_MSMS_MASK);
 				}
 			}
 			xiic_setreg16(i2c, XIIC_DTR_REG_OFFSET, data);
@@ -1148,10 +1219,10 @@ static void xiic_start_send(struct xiic_i2c *i2c)
 
 		/* Clear any pending Tx empty, Tx Error and then enable them */
 		xiic_irq_clr_en(i2c, XIIC_INTR_TX_EMPTY_MASK |
-				XIIC_INTR_TX_ERROR_MASK |
-				XIIC_INTR_BNB_MASK |
-				((i2c->nmsgs > 1 || xiic_tx_space(i2c)) ?
-				XIIC_INTR_TX_HALF_MASK : 0));
+						XIIC_INTR_TX_ERROR_MASK |
+						XIIC_INTR_BNB_MASK |
+						((i2c->nmsgs > 1 || xiic_tx_space(i2c)) ?
+						XIIC_INTR_TX_HALF_MASK : 0));
 
 		xiic_fill_tx_fifo(i2c);
 	} else {
@@ -1173,9 +1244,9 @@ static void xiic_start_send(struct xiic_i2c *i2c)
 		if (cr & XIIC_CR_MSMS_MASK) {
 			/* Already a master, RSTA should be set */
 			xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, (cr |
-					XIIC_CR_REPEATED_START_MASK |
-					XIIC_CR_DIR_IS_TX_MASK) &
-					~(XIIC_CR_NO_ACK_MASK));
+									XIIC_CR_REPEATED_START_MASK |
+									XIIC_CR_DIR_IS_TX_MASK) &
+								~(XIIC_CR_NO_ACK_MASK));
 		}
 
 		/* Write address to FIFO */
@@ -1189,14 +1260,14 @@ static void xiic_start_send(struct xiic_i2c *i2c)
 			/* Start Tx by writing to CR */
 			cr = xiic_getreg8(i2c, XIIC_CR_REG_OFFSET);
 			xiic_setreg8(i2c, XIIC_CR_REG_OFFSET, cr |
-					XIIC_CR_MSMS_MASK |
-					XIIC_CR_DIR_IS_TX_MASK);
+									XIIC_CR_MSMS_MASK |
+									XIIC_CR_DIR_IS_TX_MASK);
 		}
 
 		/* Clear any pending Tx empty, Tx Error and then enable them */
 		xiic_irq_clr_en(i2c, XIIC_INTR_TX_EMPTY_MASK |
-				XIIC_INTR_TX_ERROR_MASK |
-				XIIC_INTR_BNB_MASK);
+						XIIC_INTR_TX_ERROR_MASK |
+						XIIC_INTR_BNB_MASK);
 	}
 
 	i2c->prev_msg_tx = true;
@@ -1326,7 +1397,7 @@ static int xiic_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
 	int err;
 
 	dev_dbg(adap->dev.parent, "%s entry SR: 0x%x\n", __func__,
-		xiic_getreg8(i2c, XIIC_SR_REG_OFFSET));
+			xiic_getreg8(i2c, XIIC_SR_REG_OFFSET));
 
 	err = pm_runtime_resume_and_get(i2c->dev);
 	if (err < 0)
@@ -1370,8 +1441,8 @@ static int xiic_xfer_atomic(struct i2c_adapter *adap, struct i2c_msg *msgs, int 
 		return err;
 
 	err = readl_poll_timeout_atomic(i2c->base + XIIC_SR_REG_OFFSET,
-					status_reg, !(status_reg & XIIC_SR_BUS_BUSY_MASK),
-					1, XIIC_XFER_TIMEOUT_US);
+						status_reg, !(status_reg & XIIC_SR_BUS_BUSY_MASK),
+						1, XIIC_XFER_TIMEOUT_US);
 
 	if (err) /* Timeout */
 		err = -ETIMEDOUT;
@@ -1459,7 +1530,7 @@ static int xiic_i2c_probe(struct platform_device *pdev)
 	i2c_set_adapdata(&i2c->adap, i2c);
 	i2c->adap.dev.parent = &pdev->dev;
 	i2c->adap.dev.of_node = pdev->dev.of_node;
-	snprintf(i2c->adap.name, sizeof(i2c->adap.name),
+	sprintf(i2c->adap.name, 
 		 DRIVER_NAME " %s", pdev->name);
 
 	mutex_init(&i2c->lock);
@@ -1476,17 +1547,27 @@ static int xiic_i2c_probe(struct platform_device *pdev)
 	pm_runtime_set_active(i2c->dev);
 	pm_runtime_enable(i2c->dev);
 
+	{
+		u32 slave_addr;
+
+		if (of_property_read_u32(pdev->dev.of_node, "slave-address",
+					 &slave_addr) == 0)
+			i2c->slave_addr = slave_addr;
+		else
+			i2c->slave_addr = 0;
+	}
+
 	/* SCL frequency configuration */
 	i2c->input_clk = clk_get_rate(i2c->clk);
 	ret = of_property_read_u32(pdev->dev.of_node, "clock-frequency",
-				   &i2c->i2c_clk);
+					   &i2c->i2c_clk);
 	/* If clock-frequency not specified in DT, do not configure in SW */
 	if (ret || i2c->i2c_clk > I2C_MAX_FAST_MODE_PLUS_FREQ)
 		i2c->i2c_clk = 0;
 
 	ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
-					xiic_process, IRQF_ONESHOT,
-					pdev->name, i2c);
+							xiic_process, IRQF_ONESHOT,
+							pdev->name, i2c);
 
 	if (ret < 0) {
 		dev_err(&pdev->dev, "Cannot claim IRQ\n");
