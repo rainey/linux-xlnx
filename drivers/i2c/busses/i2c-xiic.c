@@ -305,6 +305,7 @@ static void xiic_fill_slave_tx_fifo(struct xiic_i2c *i2c)
 	while (len--) {
 		i2c_slave_event(i2c->slave, I2C_SLAVE_READ_PROCESSED, &byte);
 		xiic_setreg8(i2c, XIIC_DTR_REG_OFFSET, byte);
+		i2c->slave_tx_pos++;
 
 		if (xiic_getreg8(i2c, XIIC_TFO_REG_OFFSET) == 0) {
 			/* FIFO empty, check if transaction ended */
