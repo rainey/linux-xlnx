@@ -9,6 +9,12 @@ title: Xilinx IIC controller
 maintainers:
   - info@mocean-labs.com
 
+description: |
+  The Xilinx I2C controller can operate as a master or a slave.
+  To use the controller in slave mode, a child node representing the slave
+  device must be defined. The 'reg' property of this child node specifies
+  the I2C slave address.
+
 allOf:
   - $ref: /schemas/i2c/i2c-controller.yaml#
 
@@ -57,4 +63,21 @@ examples:
 
       #size-cells = <0>;
       #address-cells = <1>;
+    };
+  - |
+    # Controller with a slave device at address 0x55
+    i2c@41600000 {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        compatible = "xlnx,xps-iic-2.00.a";
+        clocks = <&clkc 15>;
+        interrupt-parent = <&gic>;
+        interrupts = <0 89 4>;
+        reg = <0x41600000 0x10000>;
+
+        i2c-slave-node@55 {
+            # A specific driver would have its own compatible string.
+            compatible = "i2c-slave-example";
+            reg = <0x55>;
+        };
     };
